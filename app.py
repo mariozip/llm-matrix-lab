@@ -6,8 +6,10 @@ import gradio as gr
 from math_engine import default_matrices, random_weights, compute_self_attention
 from llm_inspector import (
     AVAILABLE_MODELS,
+    DEFAULT_PROMPT,
     get_backend_status,
     analyze_sentence,
+    step_generate_token,
     render_inspector_views,
 )
 
@@ -124,14 +126,7 @@ def run_real_llm(model_label, text, layer_idx, head_idx, avg_heads):
     run_data, err = analyze_sentence(model_label, text)
     if err:
         empty = go.Figure()
-        return (
-            gr.update(),
-            gr.update(),
-            empty,
-            empty,
-            empty,
-            err,
-        )
+        return gr.update(), gr.update(), empty, empty, empty, err
 
     max_l = run_data["meta"]["num_layers"] - 1
     max_h = run_data["meta"]["num_heads"] - 1
@@ -147,6 +142,33 @@ def run_real_llm(model_label, text, layer_idx, head_idx, avg_heads):
         fig_hs,
         info_md,
     )
+
+
+def run_step_generate(model_label, text, gen_temp, layer_idx, head_idx, avg_heads):
+    new_text, run_data, err = step_generate_token(model_label, text, temperature=gen_temp)
+    if err or run_data is None:
+        empty = go.Figure()
+        return text, gr.update(), gr.update(), empty, empty, empty, err or "Errore durante la generazione."
+
+    max_l = run_data["meta"]["num_layers"] - 1
+    max_h = run_data["meta"]["num_heads"] - 1
+    new_l = min(int(layer_idx), max_l)
+    new_h = min(int(head_idx), max_h)
+
+    fig_attn, fig_pred, fig_hs, info_md = render_inspector_views(new_l, new_h, avg_heads)
+    return (
+        new_text,
+        gr.update(maximum=max_l, value=new_l),
+        gr.update(maximum=max_h, value=new_h),
+        fig_attn,
+        fig_pred,
+        fig_hs,
+        info_md,
+    )
+
+
+def reset_prompt_text():
+    return DEFAULT_PROMPT
 
 
 # ==========================================
@@ -220,10 +242,10 @@ with gr.Blocks(title="LLM Matrix Lab") as demo:
             )
 
         # --- SCHEDA 2: VERO LLM AI RAGGI X ---
-        with gr.Tab("Modulo 2: LLM Reale ai Raggi X (GPU Colab)"):
+        with gr.Tab("Modulo 2: LLM Reale ai Raggi X (Colab)"):
             gr.Markdown(
-                "Inserisci una frase reale per ispezionare dal vivo le **vere matrici di attenzione**, "
-                "l'evoluzione della matrice `Hidden State` tra i Layer e la moltiplicazione finale che predice la parola successiva."
+                "Inserisci una frase reale per ispezionare le **vere matrici di attenzione** e clicca "
+                "**+ Genera 1 token** per vedere dal vivo il ciclo autoregressivo far crescere le matrici passo dopo passo!"
             )
             llm_info_md = gr.Markdown(value=get_backend_status())
 
@@ -235,11 +257,22 @@ with gr.Blocks(title="LLM Matrix Lab") as demo:
                     scale=2,
                 )
                 prompt_tb = gr.Textbox(
-                    label="Frase di input (scrivila incompleta per vedere cosa predice!)",
-                    value="Il gatto salta sul tavolo perché ha visto un",
+                    label="Frase di input (si allunga a ogni passo di generazione!)",
+                    value=DEFAULT_PROMPT,
                     scale=3,
                 )
-                btn_analyze = gr.Button("Analizza frase", variant="primary", scale=1)
+
+            with gr.Row():
+                btn_analyze = gr.Button("Analizza frase", variant="secondary")
+                btn_step = gr.Button("+ Genera 1 token (Passo successivo)", variant="primary")
+                btn_reset_prompt = gr.Button("↺ Ripristina frase")
+                gen_temp_slider = gr.Slider(
+                    label="Temperatura generazione (0 = sempre la #1)",
+                    minimum=0.0,
+                    maximum=1.5,
+                    step=0.1,
+                    value=0.0,
+                )
 
             with gr.Row():
                 layer_slider = gr.Slider(label="Layer (strato del Transformer)", minimum=0, maximum=23, step=1, value=0)
@@ -253,7 +286,6 @@ with gr.Blocks(title="LLM Matrix Lab") as demo:
             with gr.Accordion("Evoluzione della matrice Hidden State X^(l) al Layer selezionato", open=True):
                 real_hs_plot = gr.Plot()
 
-            # Avvia l'analisi vera (scarica il modello la prima volta, ~10 sec su Colab)
             btn_analyze.click(
                 run_real_llm,
                 inputs=[model_dd, prompt_tb, layer_slider, head_slider, avg_heads_chk],
@@ -264,8 +296,17 @@ with gr.Blocks(title="LLM Matrix Lab") as demo:
                 inputs=[model_dd, prompt_tb, layer_slider, head_slider, avg_heads_chk],
                 outputs=[layer_slider, head_slider, real_attn_plot, real_pred_plot, real_hs_plot, llm_info_md],
             )
+            btn_step.click(
+                run_step_generate,
+                inputs=[model_dd, prompt_tb, gen_temp_slider, layer_slider, head_slider, avg_heads_chk],
+                outputs=[prompt_tb, layer_slider, head_slider, real_attn_plot, real_pred_plot, real_hs_plot, llm_info_md],
+            )
+            btn_reset_prompt.click(reset_prompt_text, outputs=[prompt_tb]).then(
+                run_real_llm,
+                inputs=[model_dd, prompt_tb, layer_slider, head_slider, avg_heads_chk],
+                outputs=[layer_slider, head_slider, real_attn_plot, real_pred_plot, real_hs_plot, llm_info_md],
+            )
 
-            # Spostare gli slider aggiorna i grafici istantaneamente dalla cache!
             for ctrl in [layer_slider, head_slider, avg_heads_chk]:
                 ctrl.change(
                     render_inspector_views,
