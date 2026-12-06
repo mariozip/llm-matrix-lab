@@ -4,10 +4,18 @@ import plotly.graph_objects as go
 import gradio as gr
 
 from math_engine import default_matrices, random_weights, compute_self_attention
+from llm_inspector import (
+    AVAILABLE_MODELS,
+    get_backend_status,
+    analyze_sentence,
+    render_inspector_views,
+)
 
 
+# ==========================================
+# FUNZIONI DI SUPPORTO — MODULO 1 (MICROSCOPIO)
+# ==========================================
 def to_float_matrix(data):
-    """Converte in sicurezza i dati delle tabelle Gradio in array NumPy float."""
     arr = np.asarray(data, dtype=object)
     cleaned = np.zeros(arr.shape, dtype=float)
     for i in range(arr.shape[0]):
@@ -27,14 +35,11 @@ def parse_tokens(tokens_str, expected_len):
 
 
 def make_heatmap(matrix, title, x_labels, y_labels, colorscale="RdBu", zmin=None, zmax=None):
-    """Disegna una heatmap Plotly interattiva con i valori stampati in ogni cella."""
-    # Sostituisce -inf con NaN per non alterare la scala colori nei grafici mascherati
     plot_data = np.where(np.isfinite(matrix), matrix, np.nan)
     text_labels = [
         ["-∞" if not np.isfinite(val) else f"{val:.2f}" for val in row]
         for row in matrix
     ]
-
     fig = go.Figure(
         data=go.Heatmap(
             z=plot_data,
@@ -57,7 +62,7 @@ def make_heatmap(matrix, title, x_labels, y_labels, colorscale="RdBu", zmin=None
     return fig
 
 
-def run_experiment(tokens_str, X_in, WQ_in, WK_in, WV_in, use_scaling, use_causal_mask, temperature):
+def run_microscope(tokens_str, X_in, WQ_in, WK_in, WV_in, use_scaling, use_causal_mask, temperature):
     X = to_float_matrix(X_in)
     W_Q = to_float_matrix(WQ_in)
     W_K = to_float_matrix(WK_in)
@@ -76,130 +81,201 @@ def run_experiment(tokens_str, X_in, WQ_in, WK_in, WV_in, use_scaling, use_causa
     fig_q = make_heatmap(res["Q"], "Q = X · W_Q (Query)", dim_labels, tokens, colorscale="Teal")
     fig_k = make_heatmap(res["K"], "K = X · W_K (Key)", dim_labels, tokens, colorscale="Purp")
     fig_v = make_heatmap(res["V"], "V = X · W_V (Value)", dim_labels, tokens, colorscale="Greens")
-
     fig_scores = make_heatmap(
         res["masked_scores"],
         f"Punteggi (Q · Kᵀ) / {res['scale_factor'] * temperature:.2f}",
-        tokens,
-        tokens,
-        colorscale="RdBu",
+        tokens, tokens, colorscale="RdBu",
     )
     fig_attn = make_heatmap(
         res["attention_weights"],
         "Pesi di Attenzione (dopo Softmax)",
-        tokens,
-        tokens,
-        colorscale="Blues",
-        zmin=0.0,
-        zmax=1.0,
+        tokens, tokens, colorscale="Blues", zmin=0.0, zmax=1.0,
     )
     fig_out = make_heatmap(
         res["output"],
         "Output Finale = Attenzione · V",
-        dim_labels,
-        tokens,
-        colorscale="Viridis",
+        dim_labels, tokens, colorscale="Viridis",
     )
 
-    # Spiegazione leggibile dell'ultima riga (l'ultimo token della frase)
     last_tok = tokens[-1]
     weights_last = res["attention_weights"][-1]
     breakdown = " + ".join([f"**{w*100:.1f}%** `{t}`" for t, w in zip(tokens, weights_last)])
     summary = (
         f"### Cosa sta succedendo all'ultimo token (`{last_tok}`)?\n"
         f"Il suo nuovo vettore di output è una combinazione lineare dei vettori **V**:\n\n"
-        f"> `{last_tok}` = {breakdown}\n\n"
-        f"*Prova a cambiare i numeri nelle matrici qui sotto o a muovere lo slider della Temperatura per vedere come cambia il calcolo!*"
+        f"> `{last_tok}` = {breakdown}"
     )
-
     return fig_q, fig_k, fig_v, fig_scores, fig_attn, fig_out, summary
 
 
-def reset_all():
+def reset_microscope():
     X, W_Q, W_K, W_V = default_matrices()
     return "Il, gatto, dorme, bene", X, W_Q, W_K, W_V, True, True, 1.0
 
 
 def randomize_w():
-    W_Q, W_K, W_V = random_weights(4)
-    return W_Q, W_K, W_V
+    return random_weights(4)
 
 
+# ==========================================
+# FUNZIONI DI SUPPORTO — MODULO 2 (LLM REALE)
+# ==========================================
+def run_real_llm(model_label, text, layer_idx, head_idx, avg_heads):
+    run_data, err = analyze_sentence(model_label, text)
+    if err:
+        empty = go.Figure()
+        return (
+            gr.update(),
+            gr.update(),
+            empty,
+            empty,
+            empty,
+            err,
+        )
+
+    max_l = run_data["meta"]["num_layers"] - 1
+    max_h = run_data["meta"]["num_heads"] - 1
+    new_l = min(int(layer_idx), max_l)
+    new_h = min(int(head_idx), max_h)
+
+    fig_attn, fig_pred, fig_hs, info_md = render_inspector_views(new_l, new_h, avg_heads)
+    return (
+        gr.update(maximum=max_l, value=new_l),
+        gr.update(maximum=max_h, value=new_h),
+        fig_attn,
+        fig_pred,
+        fig_hs,
+        info_md,
+    )
+
+
+# ==========================================
+# INTERFACCIA GRADIO MULTI-SCHEDA
+# ==========================================
 X0, WQ0, WK0, WV0 = default_matrices()
 dim_headers = ["d1", "d2", "d3", "d4"]
 
 with gr.Blocks(title="LLM Matrix Lab") as demo:
-    gr.Markdown(
-        """
-        # LLM Matrix Lab — Modulo 1: Self-Attention al Microscopio
-        Esplora passo dopo passo come la formula fondamentale dei Transformer trasforma le matrici:
-        $$\\text{Attention}(Q, K, V) = \\text{softmax}\\left(\\frac{Q \\cdot K^T}{\\sqrt{d_k}} + M\\right) \\cdot V$$
-        """
-    )
+    gr.Markdown("# LLM Matrix Lab — Laboratorio Interattivo di Calcolo Matriciale per AI")
 
-    with gr.Row():
-        tokens_input = gr.Textbox(
-            label="Token della frase (4 parole separate da virgola)",
-            value="Il, gatto, dorme, bene",
-            scale=2,
-        )
-        scaling_chk = gr.Checkbox(label="Scaling (1 / √d_k)", value=True)
-        mask_chk = gr.Checkbox(label="Maschera Causale (GPT)", value=True)
-        temp_slider = gr.Slider(
-            label="Temperatura (effetto su Softmax)",
-            minimum=0.1,
-            maximum=3.0,
-            step=0.1,
-            value=1.0,
-        )
+    with gr.Tabs():
+        # --- SCHEDA 1: MICROSCOPIO ---
+        with gr.Tab("Modulo 1: Self-Attention al Microscopio (4x4)"):
+            gr.Markdown(
+                "Esplora a mano la formula dei Transformer: "
+                "$$\\text{Attention}(Q, K, V) = \\text{softmax}\\left(\\frac{Q \\cdot K^T}{\\sqrt{d_k}} + M\\right) \\cdot V$$"
+            )
+            with gr.Row():
+                tokens_input = gr.Textbox(
+                    label="Token della frase (4 parole separate da virgola)",
+                    value="Il, gatto, dorme, bene",
+                    scale=2,
+                )
+                scaling_chk = gr.Checkbox(label="Scaling (1 / √d_k)", value=True)
+                mask_chk = gr.Checkbox(label="Maschera Causale (GPT)", value=True)
+                temp_slider = gr.Slider(
+                    label="Temperatura", minimum=0.1, maximum=3.0, step=0.1, value=1.0
+                )
 
-    with gr.Row():
-        btn_run = gr.Button("Ricalcola Matrici", variant="primary")
-        btn_rand = gr.Button("Pesi W Casuali")
-        btn_reset = gr.Button("Ripristina Esempio")
+            with gr.Row():
+                btn_run = gr.Button("Ricalcola Matrici", variant="primary")
+                btn_rand = gr.Button("Pesi W Casuali")
+                btn_reset = gr.Button("Ripristina Esempio")
 
-    summary_md = gr.Markdown()
+            summary_md = gr.Markdown()
 
-    with gr.Row():
-        plot_scores = gr.Plot(label="Q · K^T")
-        plot_attn = gr.Plot(label="Softmax (Attenzione)")
-        plot_out = gr.Plot(label="Output Finale")
+            with gr.Row():
+                plot_scores = gr.Plot()
+                plot_attn = gr.Plot()
+                plot_out = gr.Plot()
 
-    with gr.Accordion("Visualizza le matrici intermedie Q, K, V", open=False):
-        with gr.Row():
-            plot_q = gr.Plot()
-            plot_k = gr.Plot()
-            plot_v = gr.Plot()
+            with gr.Accordion("Visualizza le matrici intermedie Q, K, V", open=False):
+                with gr.Row():
+                    plot_q = gr.Plot()
+                    plot_k = gr.Plot()
+                    plot_v = gr.Plot()
 
-    with gr.Accordion("Modifica a mano le matrici di ingresso (X, W_Q, W_K, W_V)", open=True):
-        with gr.Row():
-            df_x = gr.Dataframe(value=X0, headers=dim_headers, datatype="number", type="numpy", interactive=True, label="X (Embeddings 4x4)")
-            df_wq = gr.Dataframe(value=WQ0, headers=dim_headers, datatype="number", type="numpy", interactive=True, label="W_Q (Pesi Query 4x4)")
-        with gr.Row():
-            df_wk = gr.Dataframe(value=WK0, headers=dim_headers, datatype="number", type="numpy", interactive=True, label="W_K (Pesi Key 4x4)")
-            df_wv = gr.Dataframe(value=WV0, headers=dim_headers, datatype="number", type="numpy", interactive=True, label="W_V (Pesi Value 4x4)")
+            with gr.Accordion("Modifica a mano le matrici di ingresso (X, W_Q, W_K, W_V)", open=True):
+                with gr.Row():
+                    df_x = gr.Dataframe(value=X0, headers=dim_headers, datatype="number", type="numpy", interactive=True, label="X (Embeddings 4x4)")
+                    df_wq = gr.Dataframe(value=WQ0, headers=dim_headers, datatype="number", type="numpy", interactive=True, label="W_Q (Pesi Query 4x4)")
+                with gr.Row():
+                    df_wk = gr.Dataframe(value=WK0, headers=dim_headers, datatype="number", type="numpy", interactive=True, label="W_K (Pesi Key 4x4)")
+                    df_wv = gr.Dataframe(value=WV0, headers=dim_headers, datatype="number", type="numpy", interactive=True, label="W_V (Pesi Value 4x4)")
 
-    inputs = [tokens_input, df_x, df_wq, df_wk, df_wv, scaling_chk, mask_chk, temp_slider]
-    outputs = [plot_q, plot_k, plot_v, plot_scores, plot_attn, plot_out, summary_md]
+            m1_inputs = [tokens_input, df_x, df_wq, df_wk, df_wv, scaling_chk, mask_chk, temp_slider]
+            m1_outputs = [plot_q, plot_k, plot_v, plot_scores, plot_attn, plot_out, summary_md]
 
-    # Ricalcola automaticamente all'avvio e quando si clicca o si muovono i controlli
-    demo.load(run_experiment, inputs=inputs, outputs=outputs)
-    btn_run.click(run_experiment, inputs=inputs, outputs=outputs)
-    scaling_chk.change(run_experiment, inputs=inputs, outputs=outputs)
-    mask_chk.change(run_experiment, inputs=inputs, outputs=outputs)
-    temp_slider.change(run_experiment, inputs=inputs, outputs=outputs)
-    tokens_input.submit(run_experiment, inputs=inputs, outputs=outputs)
+            demo.load(run_microscope, inputs=m1_inputs, outputs=m1_outputs)
+            btn_run.click(run_microscope, inputs=m1_inputs, outputs=m1_outputs)
+            scaling_chk.change(run_microscope, inputs=m1_inputs, outputs=m1_outputs)
+            mask_chk.change(run_microscope, inputs=m1_inputs, outputs=m1_outputs)
+            temp_slider.change(run_microscope, inputs=m1_inputs, outputs=m1_outputs)
+            tokens_input.submit(run_microscope, inputs=m1_inputs, outputs=m1_outputs)
+            btn_rand.click(randomize_w, outputs=[df_wq, df_wk, df_wv]).then(
+                run_microscope, inputs=m1_inputs, outputs=m1_outputs
+            )
+            btn_reset.click(reset_microscope, outputs=m1_inputs).then(
+                run_microscope, inputs=m1_inputs, outputs=m1_outputs
+            )
 
-    btn_rand.click(randomize_w, outputs=[df_wq, df_wk, df_wv]).then(
-        run_experiment, inputs=inputs, outputs=outputs
-    )
-    btn_reset.click(reset_all, outputs=inputs).then(
-        run_experiment, inputs=inputs, outputs=outputs
-    )
+        # --- SCHEDA 2: VERO LLM AI RAGGI X ---
+        with gr.Tab("Modulo 2: LLM Reale ai Raggi X (GPU Colab)"):
+            gr.Markdown(
+                "Inserisci una frase reale per ispezionare dal vivo le **vere matrici di attenzione**, "
+                "l'evoluzione della matrice `Hidden State` tra i Layer e la moltiplicazione finale che predice la parola successiva."
+            )
+            llm_info_md = gr.Markdown(value=get_backend_status())
+
+            with gr.Row():
+                model_dd = gr.Dropdown(
+                    choices=list(AVAILABLE_MODELS.keys()),
+                    value=list(AVAILABLE_MODELS.keys())[0],
+                    label="Modello LLM Open-Source",
+                    scale=2,
+                )
+                prompt_tb = gr.Textbox(
+                    label="Frase di input (scrivila incompleta per vedere cosa predice!)",
+                    value="Il gatto salta sul tavolo perché ha visto un",
+                    scale=3,
+                )
+                btn_analyze = gr.Button("Analizza frase", variant="primary", scale=1)
+
+            with gr.Row():
+                layer_slider = gr.Slider(label="Layer (strato del Transformer)", minimum=0, maximum=23, step=1, value=0)
+                head_slider = gr.Slider(label="Head (testa di attenzione)", minimum=0, maximum=13, step=1, value=0)
+                avg_heads_chk = gr.Checkbox(label="Mostra media di tutte le Head", value=False)
+
+            with gr.Row():
+                real_attn_plot = gr.Plot(label="Matrice di Attenzione Reale")
+                real_pred_plot = gr.Plot(label="Predizione Token Successivo")
+
+            with gr.Accordion("Evoluzione della matrice Hidden State X^(l) al Layer selezionato", open=True):
+                real_hs_plot = gr.Plot()
+
+            # Avvia l'analisi vera (scarica il modello la prima volta, ~10 sec su Colab)
+            btn_analyze.click(
+                run_real_llm,
+                inputs=[model_dd, prompt_tb, layer_slider, head_slider, avg_heads_chk],
+                outputs=[layer_slider, head_slider, real_attn_plot, real_pred_plot, real_hs_plot, llm_info_md],
+            )
+            prompt_tb.submit(
+                run_real_llm,
+                inputs=[model_dd, prompt_tb, layer_slider, head_slider, avg_heads_chk],
+                outputs=[layer_slider, head_slider, real_attn_plot, real_pred_plot, real_hs_plot, llm_info_md],
+            )
+
+            # Spostare gli slider aggiorna i grafici istantaneamente dalla cache!
+            for ctrl in [layer_slider, head_slider, avg_heads_chk]:
+                ctrl.change(
+                    render_inspector_views,
+                    inputs=[layer_slider, head_slider, avg_heads_chk],
+                    outputs=[real_attn_plot, real_pred_plot, real_hs_plot, llm_info_md],
+                )
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--colab", action="store_true", help="Crea un link pubblico (usalo su Colab)")
+    parser.add_argument("--colab", action="store_true", help="Crea un link pubblico Gradio")
     args = parser.parse_args()
     demo.launch(share=args.colab)
