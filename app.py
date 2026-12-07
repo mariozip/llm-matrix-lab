@@ -12,6 +12,12 @@ from llm_inspector import (
     step_generate_token,
     render_inspector_views,
 )
+from advanced_modules import (
+    default_mlp_input,
+    run_mlp_experiment,
+    LORA_PATTERNS,
+    run_lora_experiment,
+)
 
 
 # ==========================================
@@ -171,18 +177,25 @@ def reset_prompt_text():
     return DEFAULT_PROMPT
 
 
+def next_seed(current_seed):
+    return int(current_seed) + 1
+
+
 # ==========================================
-# INTERFACCIA GRADIO MULTI-SCHEDA
+# INTERFACCIA GRADIO COMPLETA (4 MODULI)
 # ==========================================
 X0, WQ0, WK0, WV0 = default_matrices()
+MLP_X0 = default_mlp_input()
 dim_headers = ["d1", "d2", "d3", "d4"]
 
 with gr.Blocks(title="LLM Matrix Lab") as demo:
-    gr.Markdown("# LLM Matrix Lab — Laboratorio Interattivo di Calcolo Matriciale per AI")
+    gr.Markdown("# LLM Matrix Lab — Laboratorio Completo di Calcolo Matriciale per AI")
 
     with gr.Tabs():
-        # --- SCHEDA 1: MICROSCOPIO ---
-        with gr.Tab("Modulo 1: Self-Attention al Microscopio (4x4)"):
+        # =========================================
+        # SCHEDA 1: SELF-ATTENTION AL MICROSCOPIO
+        # =========================================
+        with gr.Tab("1. Self-Attention (4x4)"):
             gr.Markdown(
                 "Esplora a mano la formula dei Transformer: "
                 "$$\\text{Attention}(Q, K, V) = \\text{softmax}\\left(\\frac{Q \\cdot K^T}{\\sqrt{d_k}} + M\\right) \\cdot V$$"
@@ -195,9 +208,7 @@ with gr.Blocks(title="LLM Matrix Lab") as demo:
                 )
                 scaling_chk = gr.Checkbox(label="Scaling (1 / √d_k)", value=True)
                 mask_chk = gr.Checkbox(label="Maschera Causale (GPT)", value=True)
-                temp_slider = gr.Slider(
-                    label="Temperatura", minimum=0.1, maximum=3.0, step=0.1, value=1.0
-                )
+                temp_slider = gr.Slider(label="Temperatura", minimum=0.1, maximum=3.0, step=0.1, value=1.0)
 
             with gr.Row():
                 btn_run = gr.Button("Ricalcola Matrici", variant="primary")
@@ -241,8 +252,10 @@ with gr.Blocks(title="LLM Matrix Lab") as demo:
                 run_microscope, inputs=m1_inputs, outputs=m1_outputs
             )
 
-        # --- SCHEDA 2: VERO LLM AI RAGGI X ---
-        with gr.Tab("Modulo 2: LLM Reale ai Raggi X (Colab)"):
+        # =========================================
+        # SCHEDA 2: VERO LLM AI RAGGI X (COLAB)
+        # =========================================
+        with gr.Tab("2. LLM Reale ai Raggi X (Colab)"):
             gr.Markdown(
                 "Inserisci una frase reale per ispezionare le **vere matrici di attenzione** e clicca "
                 "**+ Genera 1 token** per vedere dal vivo il ciclo autoregressivo far crescere le matrici passo dopo passo!"
@@ -268,10 +281,7 @@ with gr.Blocks(title="LLM Matrix Lab") as demo:
                 btn_reset_prompt = gr.Button("↺ Ripristina frase")
                 gen_temp_slider = gr.Slider(
                     label="Temperatura generazione (0 = sempre la #1)",
-                    minimum=0.0,
-                    maximum=1.5,
-                    step=0.1,
-                    value=0.0,
+                    minimum=0.0, maximum=1.5, step=0.1, value=0.0,
                 )
 
             with gr.Row():
@@ -313,6 +323,108 @@ with gr.Blocks(title="LLM Matrix Lab") as demo:
                     inputs=[layer_slider, head_slider, avg_heads_chk],
                     outputs=[real_attn_plot, real_pred_plot, real_hs_plot, llm_info_md],
                 )
+
+        # =========================================
+        # SCHEDA 3: MLP & NON-LINEARITÀ
+        # =========================================
+        with gr.Tab("3. MLP & Non-linearità"):
+            gr.Markdown(
+                "Subito dopo l'Attenzione, ogni token attraversa un blocco **MLP** che espande lo spazio ($d \\rightarrow 4d$), "
+                "applica una funzione **non-lineare** e poi ricomprime ($4d \\rightarrow d$). "
+                "Prova a scegliere **'Nessuna — Solo Lineare'** per vedere cosa succede!"
+            )
+            mlp_seed_state = gr.State(value=42)
+
+            with gr.Row():
+                mlp_act_dd = gr.Dropdown(
+                    choices=[
+                        "GELU (GPT / BERT)",
+                        "SiLU / Swish (Qwen / Llama)",
+                        "ReLU (Classica)",
+                        "Nessuna — Solo Lineare",
+                    ],
+                    value="GELU (GPT / BERT)",
+                    label="Funzione di Attivazione",
+                    scale=2,
+                )
+                mlp_exp_slider = gr.Slider(
+                    label="Fattore di espansione (d → k·d)",
+                    minimum=2, maximum=6, step=1, value=4,
+                )
+                mlp_res_chk = gr.Checkbox(label="Connessione Residua (+ X)", value=True)
+                btn_mlp_rand = gr.Button("Rigenera pesi W1, W2")
+                btn_mlp_run = gr.Button("Ricalcola", variant="primary")
+
+            mlp_info_md = gr.Markdown()
+
+            with gr.Row():
+                mlp_curve_plot = gr.Plot()
+                mlp_out_plot = gr.Plot()
+
+            mlp_hidden_plot = gr.Plot()
+
+            with gr.Accordion("Modifica a mano la matrice di ingresso X (4×4)", open=False):
+                mlp_x_df = gr.Dataframe(
+                    value=MLP_X0, headers=dim_headers, datatype="number", type="numpy",
+                    interactive=True, label="Matrice X in ingresso all'MLP (4 token × 4 dim)",
+                )
+
+            m3_inputs = [mlp_x_df, mlp_act_dd, mlp_exp_slider, mlp_res_chk, mlp_seed_state]
+            m3_outputs = [mlp_curve_plot, mlp_hidden_plot, mlp_out_plot, mlp_info_md]
+
+            demo.load(run_mlp_experiment, inputs=m3_inputs, outputs=m3_outputs)
+            btn_mlp_run.click(run_mlp_experiment, inputs=m3_inputs, outputs=m3_outputs)
+            for ctrl in [mlp_act_dd, mlp_exp_slider, mlp_res_chk]:
+                ctrl.change(run_mlp_experiment, inputs=m3_inputs, outputs=m3_outputs)
+            btn_mlp_rand.click(next_seed, inputs=[mlp_seed_state], outputs=[mlp_seed_state]).then(
+                run_mlp_experiment, inputs=m3_inputs, outputs=m3_outputs
+            )
+
+        # =========================================
+        # SCHEDA 4: LoRA & RANGO DELLE MATRICI
+        # =========================================
+        with gr.Tab("4. LoRA & Rango Matrici"):
+            gr.Markdown(
+                "Come fa **LoRA** ad addestrare modelli da miliardi di parametri su una sola GPU? "
+                "Approssima la matrice di aggiornamento $\\Delta W$ moltiplicando due **matrici sottili** "
+                "$A \\cdot B$ di basso rango $r$. Muovi lo slider del rango `r` e confronta i 3 tipi di matrice!"
+            )
+            lora_seed_state = gr.State(value=7)
+
+            with gr.Row():
+                lora_pattern_dd = gr.Dropdown(
+                    choices=LORA_PATTERNS,
+                    value=LORA_PATTERNS[0],
+                    label="Tipo di Matrice Target ΔW (16×16)",
+                    scale=3,
+                )
+                lora_rank_slider = gr.Slider(
+                    label="Rango LoRA (r)",
+                    minimum=1, maximum=16, step=1, value=3,
+                    scale=2,
+                )
+                btn_lora_rand = gr.Button("Nuova matrice casuale")
+
+            lora_info_md = gr.Markdown()
+
+            with gr.Row():
+                lora_orig_plot = gr.Plot()
+                lora_rec_plot = gr.Plot()
+                lora_err_plot = gr.Plot()
+
+            with gr.Row():
+                lora_sv_plot = gr.Plot()
+                lora_ab_plot = gr.Plot()
+
+            m4_inputs = [lora_pattern_dd, lora_rank_slider, lora_seed_state]
+            m4_outputs = [lora_orig_plot, lora_rec_plot, lora_err_plot, lora_sv_plot, lora_ab_plot, lora_info_md]
+
+            demo.load(run_lora_experiment, inputs=m4_inputs, outputs=m4_outputs)
+            lora_pattern_dd.change(run_lora_experiment, inputs=m4_inputs, outputs=m4_outputs)
+            lora_rank_slider.change(run_lora_experiment, inputs=m4_inputs, outputs=m4_outputs)
+            btn_lora_rand.click(next_seed, inputs=[lora_seed_state], outputs=[lora_seed_state]).then(
+                run_lora_experiment, inputs=m4_inputs, outputs=m4_outputs
+            )
 
 
 if __name__ == "__main__":
